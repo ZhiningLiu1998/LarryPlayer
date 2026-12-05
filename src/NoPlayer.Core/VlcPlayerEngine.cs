@@ -4,6 +4,7 @@ namespace NoPlayer.Core;
 public sealed class VlcPlayerEngine : IPlayerEngine
 {
     private readonly object _gate = new();
+    private readonly object _refreshGate = new();
     private readonly IPlaybackBackend _backend;
     private PlayerSnapshot _snapshot = new();
     private string? _path;
@@ -18,6 +19,10 @@ public sealed class VlcPlayerEngine : IPlayerEngine
     private bool _audioDelayPending;
     private bool _subtitleDelayPending;
     private int _generation;
+    private int _refreshGeneration;
+    private bool _refreshQueued;
+    private bool _refreshPending;
+    private bool _refreshFailed;
     private bool _disposed;
 
     public VlcPlayerEngine() : this(new VlcPlaybackBackend()) { }
@@ -280,12 +285,13 @@ public sealed class VlcPlayerEngine : IPlayerEngine
         _backend.SetMuted(_muted);
     }
 
-    private void ApplyPendingSeek()
+    private bool ApplyPendingSeek()
     {
         if (_pendingSeek is not { } position || !_backend.IsSeekable)
-            return;
+            return false;
         _backend.Seek(ClampPosition(position));
         _pendingSeek = null;
+        return true;
     }
 
     private void RefreshSnapshot(PlayerSnapshot? state = null)
@@ -314,15 +320,48 @@ public sealed class VlcPlayerEngine : IPlayerEngine
 
     private void QueueRefresh(bool failed)
     {
-        var generation = Volatile.Read(ref _generation);
         // Never call VLC, take the player lock, or invoke UI subscribers on a VLC callback thread.
-        ThreadPool.QueueUserWorkItem(_ =>
+        var generation = Volatile.Read(ref _generation);
+        lock (_refreshGate)
         {
+            if (generation != Volatile.Read(ref _generation))
+                return;
+            if (_refreshGeneration != generation)
+            {
+                _refreshGeneration = generation;
+                _refreshFailed = false;
+            }
+            _refreshPending = true;
+            _refreshFailed |= failed;
+            if (_refreshQueued)
+                return;
+            _refreshQueued = true;
+        }
+        ThreadPool.QueueUserWorkItem(static state => ((VlcPlayerEngine)state!).DrainRefresh(), this);
+    }
+
+    private void DrainRefresh()
+    {
+        while (true)
+        {
+            int generation;
+            bool failed;
+            lock (_refreshGate)
+            {
+                if (!_refreshPending)
+                {
+                    _refreshQueued = false;
+                    return;
+                }
+                generation = _refreshGeneration;
+                failed = _refreshFailed;
+                _refreshPending = _refreshFailed = false;
+            }
             string? error = null;
             lock (_gate)
             {
                 if (_disposed || generation != _generation)
-                    return;
+                    continue;
                 var state = _backend.ReadSnapshot();
                 // VLC reports volume -1 until an audio output exists; early writes are ignored.
                 if (_audioSettingsPending && state.Volume >= 0)
@@ -333,8 +372,8 @@ public sealed class VlcPlayerEngine : IPlayerEngine
                 if (state.IsPlaying)
                     ApplyPendingDelays();
                 RefreshSnapshot(state);
-                ApplyPendingSeek();
-                RefreshSnapshot();
+                if (ApplyPendingSeek())
+                    RefreshSnapshot();
                 if (failed)
                 {
                     _pendingSeek = null;
@@ -343,7 +382,7 @@ public sealed class VlcPlayerEngine : IPlayerEngine
                 }
             }
             Notify(error);
-        });
+        }
     }
 
     private void Notify(string? error = null)

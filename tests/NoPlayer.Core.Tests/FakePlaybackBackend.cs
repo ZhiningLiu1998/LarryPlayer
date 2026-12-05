@@ -15,6 +15,8 @@ internal sealed class FakePlaybackBackend : IPlaybackBackend
     internal int PlayCalls { get; private set; }
     internal int StopCalls { get; private set; }
     internal int DisposeCalls { get; private set; }
+    internal int SnapshotReads { get; private set; }
+    internal Action? BeforeSnapshotRead { get; set; }
     internal string? OpenedPath { get; private set; }
     internal string? SubtitlePath { get; private set; }
     internal List<long> Seeks { get; } = [];
@@ -25,6 +27,8 @@ internal sealed class FakePlaybackBackend : IPlaybackBackend
     public PlayerSnapshot ReadSnapshot()
     {
         ObjectDisposedException.ThrowIf(DisposeCalls != 0, this);
+        SnapshotReads++;
+        BeforeSnapshotRead?.Invoke();
         return State;
     }
 
